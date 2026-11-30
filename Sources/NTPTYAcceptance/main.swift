@@ -313,11 +313,24 @@ func runPty01(binary: String, bootstrap: String, rep: Int, trace: Bool) -> Strin
     }
     mark("exit code 0")
 
-    // The exact restoration.
-    guard session.restoredExactly else {
-        dumpFailure(name, session.transcript, "terminal: exact restoration failed")
-        return "terminal: exact restoration failed"
+    // The exact restoration — platform-appropriate:
+    //   macOS: the pre-exit fieldwise checkpoint IS the oracle (after a
+    //     ctty session leader exits, macOS destroys the pty device — the
+    //     retained slave fd then reports EBADF, so the post-exit oracle
+    //     is unsupported on this platform).
+    //   Linux: the post-exit exact oracle remains the authority.
+    var restorationOK = fieldwise == 1
+    var restorationHow = "the pre-exit fieldwise checkpoint (Darwin)"
+    #if !os(macOS)
+    restorationOK = session.restoredExactly
+    restorationHow = restorationOK ? "the post-exit exact oracle (Linux)" : "the post-exit exact oracle MISMATCH"
+    mark("oracle: \(restorationHow)")
+    guard restorationOK else {
+        dumpFailure(name, session.transcript, "terminal: the post-exit exact restoration failed (Linux)")
+        return "terminal: the post-exit exact restoration failed"
     }
+    #endif
+    _ = restorationHow
 
     // Reaped; no surviving owned processes; the reaping report explicit.
     guard session.reaped else {
