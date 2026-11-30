@@ -116,6 +116,13 @@ final class Session {
         return true
     }
 
+    func transcriptMark() -> Int { transcript.unicodeScalars.count }
+    func transcriptSince(_ mark: Int) -> String {
+        let scalars = transcript.unicodeScalars
+        guard mark < scalars.count else { return "" }
+        return String(String.UnicodeScalarView(scalars.dropFirst(mark)))
+    }
+
     func pump(timeoutMS: Int32) {
         var buf = [UInt8](repeating: 0, count: 4096)
         let n = nt_pty_read(&pty, &buf, buf.count, timeoutMS)
@@ -474,14 +481,414 @@ if caseName == "env" {
     }
     exit(all ? 0 : 1)
 }
-if caseName != "pty01" {
-    FileHandle.standardError.write(Data("cases: pty01, fixture, env\n".utf8))
+// MARK: - The extended acceptance cases (the original behavioural
+// assertions, driven standalone).
+
+// The OpenAI-chat-completions SSE chunk framing (the same as the
+// ChatLoopback fixture: the role delta, the content deltas, the stop,
+// [DONE]).
+private func jsonEsc(_ text: String) -> String {
+    var out = ""
+    for ch in text.unicodeScalars {
+        switch ch {
+        case "\"": out += "\\\""
+        case "\\": out += "\\\\"
+        case "\n": out += "\\n"
+        case "\r": out += "\\r"
+        case "\t": out += "\\t"
+        default:
+            if ch.value < 0x20 { out += String(format: "\\u%04x", ch.value) } else { out += String(ch) }
+        }
+    }
+    return out
+}
+
+private func sseChoice(delta: String, finish: String?) -> String {
+    var inner = "{\"index\":0,\"delta\":\(delta)"
+    if let finish { inner += ",\"finish_reason\":\"\(finish)\"" } else { inner += ",\"finish_reason\":null" }
+    inner += "}"
+    return "{\"id\":\"chatcmpl-a\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"test-model\",\"choices\":[\(inner)]}"
+}
+
+private func textTurnScript(_ text: String, splits: Int) -> SSEScript {
+    var bodies: [String] = []
+    bodies.append(sseChoice(delta: "{\"role\":\"assistant\"}", finish: nil))
+    let scalars = Array(text)
+    let per = max(1, (scalars.count + max(1, splits) - 1) / max(1, splits))
+    var index = 0
+    while index < scalars.count {
+        let piece = String(scalars[index..<min(index + per, scalars.count)])
+        bodies.append(sseChoice(delta: "{\"content\":\"\(jsonEsc(piece))\"}", finish: nil))
+        index += per
+    }
+    bodies.append(sseChoice(delta: "{}", finish: "stop"))
+    bodies.append("[DONE]")
+    var chunks: [ScriptChunk] = []
+    for body in bodies {
+        chunks.append(ScriptChunk(bytes: Array("data: \(body)\n\n".utf8)))
+    }
+    return SSEScript(chunks: chunks)
+}
+
+private func toolTurnScript(tool: String, arguments: String, prefixText: String) -> SSEScript {
+    // The same framing as the ChatLoopback toolTurn fixture: the tool
+    // call rides in the DELTA ({"tool_calls":[{"index":0,...}]}), the
+    // finish_reason "tool_calls" lands on the final empty delta.
+    let call = "{\"tool_calls\":[{\"index\":0,\"id\":\"call-1\",\"type\":\"function\",\"function\":{\"name\":\"\(tool)\",\"arguments\":\"\(jsonEsc(arguments))\"}}]}"
+    var bodies: [String] = []
+    bodies.append(sseChoice(delta: "{\"role\":\"assistant\"}", finish: nil))
+    bodies.append(sseChoice(delta: "{\"content\":\"\(jsonEsc(prefixText))\"}", finish: nil))
+    bodies.append(sseChoice(delta: call, finish: nil))
+    bodies.append(sseChoice(delta: "{}", finish: "tool_calls"))
+    bodies.append("[DONE]")
+    var chunks: [ScriptChunk] = []
+    for body in bodies {
+        chunks.append(ScriptChunk(bytes: Array("data: \(body)\n\n".utf8)))
+    }
+    return SSEScript(chunks: chunks)
+}
+
+/// EOF behaviour: Ctrl+D at an empty prompt bails readLine, the input
+/// thread restores the terminal as the last transition, and the process
+/// exits 0.
+func caseEof(binary: String, bootstrap: String, rep: Int, trace: Bool) -> CaseResult {
+    let name = "eof-rep\(rep)"
+    let dir = runDir + "/" + name
+    let config = makeConfig(directory: dir, baseURL: "http://127.0.0.1:9", tools: toolsNone)
+    let session = Session(launcher: "posix-ctty", bootstrapPath: bootstrap)
+    defer { session.teardown() }
+    var overrides: [String: String] = ["NEEDLETAIL_CHAT_TEST_KEY": "acceptance-key", "NB_TEARDOWN_TRACE": "1"]
+    guard session.start(binary: binary, args: ["chat", "--config", config], overrides: overrides) else {
+        return CaseResult(name: name, passed: false, detail: "harness: spawn failed")
+    }
+    guard session.expect("needletail> ", timeoutMS: 30_000) else {
+        dumpFailure(name, session.transcript, "application: no prompt")
+        return CaseResult(name: name, passed: false, detail: "application: no prompt")
+    }
+    guard session.rawModeActive else {
+        return CaseResult(name: name, passed: false, detail: "terminal: not raw at injection")
+    }
+    guard session.send([0x04]) else {
+        return CaseResult(name: name, passed: false, detail: "harness: 0x04 write failed")
+    }
+    guard let raw = session.waitExitDraining(timeoutMS: 15_000) else {
+        dumpFailure(name, session.transcript, "application: no exit after Ctrl+D")
+        return CaseResult(name: name, passed: false, detail: "application: no exit after Ctrl+D")
+    }
+    guard session.transcript.contains("[tt] restore") else {
+        dumpFailure(name, session.transcript, "application: the restore breadcrumb absent (Ctrl+D not dispatched)")
+        return CaseResult(name: name, passed: false, detail: "application: Ctrl+D not dispatched")
+    }
+    guard raw == 0 else {
+        return CaseResult(name: name, passed: false, detail: "application: exit \(raw)")
+    }
+    guard session.restoredExactly else {
+        dumpFailure(name, session.transcript, "terminal: exact restoration failed after EOF")
+        return CaseResult(name: name, passed: false, detail: "terminal: exact restoration failed")
+    }
+    // M4-MAC-06A: the reaping ownership — the exit is recorded by
+    // waitExitDraining; the teardown closes without re-signalling and
+    // reports the ownership state. Assert the recorded state here.
+    session.teardown()
+    let reapReport = String(cString: nt_last_reap_report_cstr())
+    guard session.reaped, reapReport.hasPrefix("reaped") || reapReport.hasPrefix("already-reaped") else {
+        return CaseResult(name: name, passed: false, detail: "harness: the child was not reaped (\(reapReport))")
+    }
+    mark("reaping: \(reapReport)")
+    return CaseResult(name: name, passed: true, detail: "EOF: exit 0, exact restoration, reaped")
+}
+
+/// Signal behaviour: SIGTERM while idle must exit 143 with the terminal
+/// restored (the catchable-signal contract).
+func caseSigterm(binary: String, bootstrap: String, rep: Int, trace: Bool) -> CaseResult {
+    let name = "sigterm-rep\(rep)"
+    let dir = runDir + "/" + name
+    let config = makeConfig(directory: dir, baseURL: "http://127.0.0.1:9", tools: toolsNone)
+    let session = Session(launcher: "posix-ctty", bootstrapPath: bootstrap)
+    defer { session.teardown() }
+    var overrides: [String: String] = ["NEEDLETAIL_CHAT_TEST_KEY": "acceptance-key"]
+    guard session.start(binary: binary, args: ["chat", "--config", config], overrides: overrides) else {
+        return CaseResult(name: name, passed: false, detail: "harness: spawn failed")
+    }
+    guard session.expect("needletail> ", timeoutMS: 30_000) else {
+        dumpFailure(name, session.transcript, "application: no prompt")
+        return CaseResult(name: name, passed: false, detail: "application: no prompt")
+    }
+    kill(session.pty.childPid, SIGTERM)
+    guard let raw = session.waitExitDraining(timeoutMS: 15_000) else {
+        dumpFailure(name, session.transcript, "application: no exit after SIGTERM")
+        return CaseResult(name: name, passed: false, detail: "application: no exit after SIGTERM")
+    }
+    let exited = (raw & 0x7f) == 0
+    let code = exited ? ((raw >> 8) & 0xff) : -1
+    let termsig = exited ? -1 : (raw & 0x7f)
+    // The contract: catchable SIGTERM exits 143 by the product's own handler.
+    guard exited, code == 143 else {
+        return CaseResult(name: name, passed: false, detail: "application: SIGTERM exit code \(code) termsig \(termsig) (the contract = 143)")
+    }
+    guard session.restoredExactly else {
+        dumpFailure(name, session.transcript, "terminal: exact restoration failed after SIGTERM")
+        return CaseResult(name: name, passed: false, detail: "terminal: exact restoration failed after SIGTERM")
+    }
+    session.teardown()
+    let reapReport = String(cString: nt_last_reap_report_cstr())
+    guard session.reaped, reapReport.hasPrefix("reaped") || reapReport.hasPrefix("already-reaped") else {
+        return CaseResult(name: name, passed: false, detail: "harness: the child was not reaped (\(reapReport))")
+    }
+    mark("reaping: \(reapReport)")
+    return CaseResult(name: name, passed: true, detail: "SIGTERM: exit 143, exact restoration, reaped")
+}
+
+/// Streaming + cancellation: a chunked streamed turn rendered live, then
+/// Ctrl+C cancels at busy, the composer settles, and the session exits
+/// cleanly with the exact restoration.
+func caseStreamCancel(binary: String, bootstrap: String, rep: Int, trace: Bool) -> CaseResult {
+    let name = "stream-cancel-rep\(rep)"
+    let dir = runDir + "/" + name
+    try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+    let server = try? LoopbackSSEServer()
+    guard let server else { return CaseResult(name: name, passed: false, detail: "harness: no loopback server") }
+    server.start()
+    defer { server.stop() }
+    let port = server.port
+    let config = makeConfig(directory: dir, baseURL: "http://127.0.0.1:\(port)", tools: toolsNone)
+    server.enqueue(textTurnScript(String(repeating: "stream-payload-", count: 8), splits: 40))
+    let session = Session(launcher: "posix-ctty", bootstrapPath: bootstrap)
+    defer { session.teardown() }
+    var overrides: [String: String] = ["NEEDLETAIL_CHAT_TEST_KEY": "acceptance-key"]
+    if trace { overrides["NB_TEARDOWN_TRACE"] = "1" }
+    guard session.start(binary: binary, args: ["chat", "--config", config], overrides: overrides) else {
+        return CaseResult(name: name, passed: false, detail: "harness: spawn failed")
+    }
+    guard session.expect("needletail> ", timeoutMS: 30_000) else {
+        dumpFailure(name, session.transcript, "application: no prompt")
+        return CaseResult(name: name, passed: false, detail: "application: no prompt")
+    }
+    session.waitForQuiet(timeoutMS: 10_000)
+    session.send(Array("go\r".utf8))
+    guard session.expect("stream-payload-", timeoutMS: 30_000) else {
+        dumpFailure(name, session.transcript, "application: the stream never rendered")
+        return CaseResult(name: name, passed: false, detail: "application: the stream never rendered")
+    }
+    // Cancel at busy: the ^C dispatches the run-cancel; the composer settles.
+    guard session.send([0x03]) else {
+        return CaseResult(name: name, passed: false, detail: "harness: the cancel write failed")
+    }
+    guard session.expect("needletail> ", timeoutMS: 20_000) else {
+        dumpFailure(name, session.transcript, "application: no prompt after the cancel")
+        return CaseResult(name: name, passed: false, detail: "application: no prompt after the cancel")
+    }
+    // Settle-then-exit (the cancelled run may hold the queue entry: the
+    // warned second press is part of the contract).
+    session.send([0x03])
+    var raw = session.waitExitDraining(timeoutMS: 8_000)
+    if raw == nil {
+        session.send([0x03])
+        raw = session.waitExitDraining(timeoutMS: 10_000)
+    }
+    guard raw != nil else {
+        dumpFailure(name, session.transcript, "application: no exit after the cancel settle")
+        return CaseResult(name: name, passed: false, detail: "application: no exit after the cancel settle")
+    }
+    guard raw == 0 else {
+        return CaseResult(name: name, passed: false, detail: "application: exit \(raw!)")
+    }
+    guard session.restoredExactly else {
+        dumpFailure(name, session.transcript, "terminal: exact restoration failed after stream-cancel")
+        return CaseResult(name: name, passed: false, detail: "terminal: exact restoration failed")
+    }
+    session.teardown()
+    let reapReport = String(cString: nt_last_reap_report_cstr())
+    guard session.reaped, reapReport.hasPrefix("reaped") || reapReport.hasPrefix("already-reaped") else {
+        return CaseResult(name: name, passed: false, detail: "harness: the child was not reaped (\(reapReport))")
+    }
+    mark("reaping: \(reapReport)")
+    return CaseResult(name: name, passed: true, detail: "stream-cancel: exit 0, exact restoration, reaped")
+}
+
+/// Approval denial: a write tool batch arms the approval, the operator
+/// denies with N, the session survives, and the teardown restores.
+func caseApprovalDeny(binary: String, bootstrap: String, rep: Int, trace: Bool) -> CaseResult {
+    let name = "approval-deny-rep\(rep)"
+    let dir = runDir + "/" + name
+    try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+    try? "acceptance bytes".write(to: URL(fileURLWithPath: dir + "/note.txt"), atomically: true, encoding: .utf8)
+    let server = try? LoopbackSSEServer()
+    guard let server else { return CaseResult(name: name, passed: false, detail: "harness: no loopback server") }
+    server.start()
+    defer { server.stop() }
+    let port = server.port
+    let config = makeConfig(directory: dir, baseURL: "http://127.0.0.1:\(port)", tools: toolsWrite)
+    server.enqueue(textTurnScript("warm answer", splits: 1))
+    server.enqueue(toolTurnScript(tool: "write",
+                                  arguments: "{\"path\":\"note.txt\",\"content\":\"x\"}",
+                                  prefixText: "writing:"))
+    let session = Session(launcher: "posix-ctty", bootstrapPath: bootstrap)
+    defer { session.teardown() }
+    // The per-case child state dir: the store isolates this case from
+    // other cases' unresolved mutating outcomes (the product honestly
+    // blocks a chat that would inherit unresolved session outcomes).
+    var overrides: [String: String] = [
+        "NEEDLETAIL_CHAT_TEST_KEY": "acceptance-key",
+        "NB_TEARDOWN_TRACE": "1",
+        "NEEDLETAIL_STATE_DIR": dir + "/state",
+    ]
+    guard session.start(binary: binary, args: ["chat", "--config", config, "--workspace", dir], overrides: overrides) else {
+        return CaseResult(name: name, passed: false, detail: "harness: spawn failed")
+    }
+    guard session.expect("needletail> ", timeoutMS: 30_000) else {
+        dumpFailure(name, session.transcript, "application: no prompt")
+        return CaseResult(name: name, passed: false, detail: "application: no prompt")
+    }
+    session.waitForQuiet(timeoutMS: 10_000)
+    session.send(Array("warm\r".utf8))
+    guard session.expect("warm answer", timeoutMS: 30_000) else {
+        dumpFailure(name, session.transcript, "application: the warm turn never rendered")
+        return CaseResult(name: name, passed: false, detail: "application: the warm turn never rendered")
+    }
+    session.waitForQuiet(timeoutMS: 10_000)
+    session.send(Array("write the note\r".utf8))
+    guard session.expect("approval required:", timeoutMS: 30_000) else {
+        dumpFailure(name, session.transcript, "application: the approval never armed")
+        return CaseResult(name: name, passed: false, detail: "application: the approval never armed")
+    }
+    session.send(Array("N\r".utf8))
+    guard session.expect("needletail> ", timeoutMS: 20_000) else {
+        dumpFailure(name, session.transcript, "application: no prompt after the deny")
+        return CaseResult(name: name, passed: false, detail: "application: no prompt after the deny")
+    }
+    // The survival window (the old watchdog killed the session at 5 s).
+    guard session.waitExitDraining(timeoutMS: 6_500) == nil else {
+        dumpFailure(name, session.transcript, "application: the session died after the deny (the old watchdog signature)")
+        return CaseResult(name: name, passed: false, detail: "application: the session died after the deny")
+    }
+    guard session.send([0x03]) else {
+        return CaseResult(name: name, passed: false, detail: "harness: the exit write failed")
+    }
+    var raw = session.waitExitDraining(timeoutMS: 8_000)
+    if raw == nil {
+        session.send([0x03])
+        raw = session.waitExitDraining(timeoutMS: 10_000)
+    }
+    guard raw != nil else {
+        dumpFailure(name, session.transcript, "application: no exit after the deny settle")
+        return CaseResult(name: name, passed: false, detail: "application: no exit after the deny settle")
+    }
+    guard raw == 0 else {
+        return CaseResult(name: name, passed: false, detail: "application: exit \(raw!)")
+    }
+    guard session.restoredExactly else {
+        dumpFailure(name, session.transcript, "terminal: exact restoration failed after the approval deny")
+        return CaseResult(name: name, passed: false, detail: "terminal: exact restoration failed")
+    }
+    session.teardown()
+    let reapReport = String(cString: nt_last_reap_report_cstr())
+    guard session.reaped, reapReport.hasPrefix("reaped") || reapReport.hasPrefix("already-reaped") else {
+        return CaseResult(name: name, passed: false, detail: "harness: the child was not reaped (\(reapReport))")
+    }
+    mark("reaping: \(reapReport)")
+    return CaseResult(name: name, passed: true, detail: "approval-deny: the deny survived, the exit was clean, the restoration was exact")
+}
+
+/// Resize behaviour: narrowing the pty rewraps the live composer (the
+/// cursor moves to the narrower column and the old wide cursor is gone).
+func caseResize(binary: String, bootstrap: String, rep: Int, trace: Bool) -> CaseResult {
+    let name = "resize-rep\(rep)"
+    let dir = runDir + "/" + name
+    let config = makeConfig(directory: dir, baseURL: "http://127.0.0.1:9", tools: toolsNone)
+    let session = Session(launcher: "posix-ctty", bootstrapPath: bootstrap)
+    defer { session.teardown() }
+    var overrides: [String: String] = ["NEEDLETAIL_CHAT_TEST_KEY": "acceptance-key"]
+    guard session.start(binary: binary, args: ["chat", "--config", config], overrides: overrides) else {
+        return CaseResult(name: name, passed: false, detail: "harness: spawn failed")
+    }
+    guard session.expect("needletail> ", timeoutMS: 30_000) else {
+        dumpFailure(name, session.transcript, "application: no prompt")
+        return CaseResult(name: name, passed: false, detail: "application: no prompt")
+    }
+    // The composer has LIVE text (never submitted): narrowing rewraps
+    // the in-flight composer line — the cursor moves to the narrow
+    // column ([23G) and the old wide cursor column ([63G) disappears.
+    session.waitForQuiet(timeoutMS: 10_000)
+    session.send(Array("the quick brown fox jumps over the lazy dog and keeps typing far past sixty columns for the wrap test text".utf8))
+    guard session.expect("far past sixty columns", timeoutMS: 20_000) else {
+        dumpFailure(name, session.transcript, "application: the composer text never rendered")
+        return CaseResult(name: name, passed: false, detail: "application: the composer text never rendered")
+    }
+    nt_pty_resize(&session.pty, 40, 60)
+    var rewrapped = false
+    let deadline = Date().addingTimeInterval(10)
+    var since = session.transcriptMark()
+    while Date() < deadline {
+        session.pump(timeoutMS: 200)
+        let fresh = session.transcriptSince(since)
+        since = session.transcriptMark()
+        if fresh.contains("[23G") && !fresh.contains("[63G") { rewrapped = true; break }
+    }
+    guard rewrapped else {
+        dumpFailure(name, session.transcript, "terminal: the narrow-rewrap render was not observed")
+        return CaseResult(name: name, passed: false, detail: "terminal: the narrow-rewrap render was not observed")
+    }
+    // The session must still be alive and exit cleanly: the composer
+    // holds unsent text (a non-empty draft), so the ^C clears the draft
+    // and the second ^C exits at idle-empty (the D2 contract).
+    session.waitForQuiet(timeoutMS: 5_000)
+    session.send([0x03])
+    usleep(300_000)
+    session.send([0x03])
+    if session.waitExitDraining(timeoutMS: 15_000) != 0 {
+        session.send([0x03])
+        let again = session.waitExitDraining(timeoutMS: 10_000)
+        guard let a = again, a == 0 else {
+            dumpFailure(name, session.transcript, "application: no clean exit after the resize")
+            return CaseResult(name: name, passed: false, detail: "application: no clean exit after the resize")
+        }
+    }
+    guard session.restoredExactly else {
+        dumpFailure(name, session.transcript, "terminal: exact restoration failed after the resize")
+        return CaseResult(name: name, passed: false, detail: "terminal: exact restoration failed")
+    }
+    guard session.reaped else {
+        return CaseResult(name: name, passed: false, detail: "harness: the child was not reaped")
+    }
+    return CaseResult(name: name, passed: true, detail: "resize: the rewrap observed, the clean exit, the exact restoration")
+}
+
+let supportedCases = ["pty01", "eof", "sigterm", "stream-cancel", "approval-deny", "resize", "fixture", "env"]
+if !supportedCases.contains(caseName) {
+    let list = supportedCases.joined(separator: ", ")
+    FileHandle.standardError.write(Data("cases: \(list)\n".utf8))
     exit(2)
 }
 
 func name_(rep: Int) -> String { "pty01-rep\(rep)" }
 
 var failures = 0
+if caseName == "eof" {
+    let r = caseEof(binary: binaryPath, bootstrap: bootstrapPath, rep: 1, trace: traceRun)
+    mark("\(r.name): \(r.passed ? "PASS" : "FAIL") — \(r.detail)")
+    exit(r.passed ? 0 : 1)
+}
+if caseName == "sigterm" {
+    let r = caseSigterm(binary: binaryPath, bootstrap: bootstrapPath, rep: 1, trace: traceRun)
+    mark("\(r.name): \(r.passed ? "PASS" : "FAIL") — \(r.detail)")
+    exit(r.passed ? 0 : 1)
+}
+if caseName == "stream-cancel" {
+    let r = caseStreamCancel(binary: binaryPath, bootstrap: bootstrapPath, rep: 1, trace: traceRun)
+    mark("\(r.name): \(r.passed ? "PASS" : "FAIL") — \(r.detail)")
+    exit(r.passed ? 0 : 1)
+}
+if caseName == "approval-deny" {
+    let r = caseApprovalDeny(binary: binaryPath, bootstrap: bootstrapPath, rep: 1, trace: traceRun)
+    mark("\(r.name): \(r.passed ? "PASS" : "FAIL") — \(r.detail)")
+    exit(r.passed ? 0 : 1)
+}
+if caseName == "resize" {
+    let r = caseResize(binary: binaryPath, bootstrap: bootstrapPath, rep: 1, trace: traceRun)
+    mark("\(r.name): \(r.passed ? "PASS" : "FAIL") — \(r.detail)")
+    exit(r.passed ? 0 : 1)
+}
 for rep in 1 ... reps {
     // The last repetition is the diagnostic run (the trace on).
     let trace = traceRun || rep == reps
