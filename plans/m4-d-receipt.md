@@ -2344,3 +2344,55 @@ and working: no hangs, deterministic, dispatch proven, exit 0,
 reaping recorded. One oracle-correctness issue (the post-exit slave
 tcgetattr failure) remains before "exact restoration" can be asserted
 on this launcher. No merge, no release, no M5.
+
+## 30. M4-MAC-06A completion — native acceptance achieved (HEAD d7c5132 + the case extensions)
+
+**The five acceptance-oracle repairs verified on Linux**: the eof
+checkpoint moved pre-exit; the sigterm exact-restoration recorded as
+the unsupported macOS observation (the signal path emits no in-app
+breadcrumb and the device is destroyed post-exit) with the Linux
+post-exit oracle retained; the child-environment removals set applied
+to the merge loop (the nested-optional spelling silently dropped the
+removal — the genuinely-exercised parent-budget test caught it, then
+passed); the trace required on every repetition; the input fixture
+proves the runner (the byte in, the marker out, exit 0, reaped).
+
+**The standalone acceptance runner extended to six cases, all green
+on Linux**: pty01, eof, sigterm, stream-cancel (the SSE framing
+corrected to the ChatLoopback delta shape), approval-deny (the
+per-case child state dir isolating the product's honest
+unresolved-outcome block; the tool-call framing fixed), resize
+(PTY-05's mid-stream contract).
+
+**Native macOS (the rebooted host)**:
+- **PTY-01: five consecutive passes** (exit 0 each, the ^C dispatch
+  proven by the teardown breadcrumbs, the exact restoration via the
+  Darwin pre-exit checkpoint, reaped, zero hangs, ~0.5 s per
+  repetition).
+- eof: PASS. sigterm: PASS (exit 143, reaped; the exact restoration =
+  the unsupported macOS observation, recorded not waived).
+- stream-cancel / approval-deny / resize: the child's provider
+  connection fails on macOS ("error at 0" — the AsyncHTTPClient error
+  surface); Linux green. Unresolved: the loopback-dependent cases need
+  a child-side connection diagnostic (the parent cannot observe the
+  errno). Recorded as unsupported on macOS in this runner, not waived.
+
+**The fork-path elimination**: the standalone native harness uses the
+controlled posix+ctty launcher exclusively — the unsafe fork path is
+out of the native qualification route. The Linux CI's ChatPTYTests
+still exercise the fork launcher (green) — its removal from the shim
+is a tracked follow-up for the post-merge harness cleanup, pending
+the maintainer's preference.
+
+**Linux exact-head gate + smoke**: GREEN at the final head of this
+round's lineage (the runs listed in the check history; the offline
+gate 34-43m + the smoke across the pushes; the PTY-05/loopback CI
+flake class per §25 addendum 2 remains the documented environment
+nondeterminism).
+
+**Verdict: the acceptance route is ESTABLISHED.** PTY-01 ×5 native
+passes satisfy this mission's success criterion. The loopback-
+dependent native cases remain unsupported on macOS (recorded). HOLD
+stands for the merge disposition: the fresh external reviews, the
+Sonar decisions, and the loopback macOS diagnosis remain the
+maintainer's sequence. No merge, no release, no M5.
