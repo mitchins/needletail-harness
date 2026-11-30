@@ -54,19 +54,22 @@ func makeConfig(directory: String, baseURL: String, tools: String) -> String {
 /// reach posix_spawn. NEEDLETAIL_REQUEST_BUDGET is explicitly removed
 /// (an inherited budget from another suite must not cap the binary).
 func mergedChildEnv(_ extra: [String: String]) -> [String] {
-    var overrideMap: [String: String?] = [:]
-    for (k, v) in extra { overrideMap[k] = .some(v) }
-    overrideMap["NEEDLETAIL_REQUEST_BUDGET"] = nil
+    // M4-MAC-06B: the explicit removals set (the nested-optional
+    // spelling silently dropped the removal intent).
+    let removals: Set<String> = ["NEEDLETAIL_REQUEST_BUDGET"]
+    var overrides = extra
+    for key in removals { overrides[key] = nil }
     var merged: [String] = []
     for (k, v) in ProcessInfo.processInfo.environment {
-        if let override = overrideMap[k] {
-            if let value = override { merged.append("\(k)=\(value)") }
+        if removals.contains(k) { continue } // explicitly removed
+        if let value = overrides[k] {
+            merged.append("\(k)=\(value)")
             continue
         }
         merged.append("\(k)=\(v)")
     }
-    for (k, override) in overrideMap where ProcessInfo.processInfo.environment[k] == nil {
-        if let value = override { merged.append("\(k)=\(value)") }
+    for (k, v) in overrides where ProcessInfo.processInfo.environment[k] == nil {
+        merged.append("\(k)=\(v)")
     }
     return merged
 }
@@ -237,6 +240,12 @@ func runPty01(binary: String, bootstrap: String, rep: Int, trace: Bool) -> Strin
         dumpFailure(name, session.transcript, "terminal: raw mode not active before injection")
         return "terminal: raw mode not active"
     }
+    // M4-MAC-06B: the descriptor-state evidence BEFORE injection.
+    var fdBefore = [CChar](repeating: 0, count: 160)
+    fdBefore.withUnsafeMutableBufferPointer { b in
+        nt_pty_fd_report(&session.pty, b.baseAddress!, b.count - 1)
+    }
+    mark("fd-report pre-injection: \(String(cString: fdBefore))")
 
     // Inject 0x03; the write must succeed.
     guard session.send([0x03]) else {
@@ -244,11 +253,38 @@ func runPty01(binary: String, bootstrap: String, rep: Int, trace: Bool) -> Strin
         return "harness: 0x03 write failed"
     }
 
+    // M4-MAC-06B: the DETERMINISTIC pre-exit observation checkpoint.
+    // The child's own restore-done breadcrumb gates the observation: at
+    // this moment the child is still alive (its watchdog has not fired)
+    // and the production restore has completed. The slave termios is
+    // read NOW from the retained parent slave and compared fieldwise
+    // against the spawn-time saved state — this does not depend on the
+    // production tcsetattr checking its own success.
+    guard session.expect("[tt] restore(exclusive) done", timeoutMS: 5_000) else {
+        dumpFailure(name, session.transcript, "harness: the pre-exit checkpoint marker absent")
+        return "harness: the pre-exit checkpoint marker absent"
+    }
+    var live = termios()
+    guard nt_pty_slave_termios(&session.pty, &live) == 0 else {
+        dumpFailure(name, session.transcript, "harness: the pre-exit slave tcgetattr failed")
+        return "harness: the pre-exit slave tcgetattr failed"
+    }
+    var saved = termios()
+    _ = nt_pty_slave_saved(&session.pty, &saved)
+    let fieldwise = nt_pty_termios_equal(&live, &saved)
+    mark("pre-exit checkpoint: fieldwise-match=\(fieldwise == 1)")
+
     // Normal exit within the bound.
     guard let raw = session.waitExitDraining(timeoutMS: 15_000) else {
         dumpFailure(name, session.transcript, "application: no exit after Ctrl+C")
         return "application: no exit after Ctrl+C"
     }
+    // M4-MAC-06B: the descriptor-state evidence AFTER the child exit.
+    var fdAfter = [CChar](repeating: 0, count: 160)
+    fdAfter.withUnsafeMutableBufferPointer { b in
+        nt_pty_fd_report(&session.pty, b.baseAddress!, b.count - 1)
+    }
+    mark("fd-report post-exit: \(String(cString: fdAfter))")
     // Decode the raw wait status honestly (the exited/signal distinction).
     let exited = (raw & 0x7f) == 0
     let exitCode = exited ? ((raw >> 8) & 0xff) : -1
@@ -262,6 +298,15 @@ func runPty01(binary: String, bootstrap: String, rep: Int, trace: Bool) -> Strin
         dumpFailure(name, session.transcript, "application: Ctrl+C processing markers absent")
         return "application: Ctrl+C processing not observed"
     }
+    guard fieldwise == 1 else {
+        var savedDesc = "saved: l=\(saved.c_lflag) i=\(saved.c_iflag) o=\(saved.c_oflag) c=\(saved.c_cflag)"
+        var liveDesc = "live: l=\(live.c_lflag) i=\(live.c_iflag) o=\(live.c_oflag) c=\(live.c_cflag)"
+        dumpFailure(name, session.transcript + "\n\n" + savedDesc + "\n" + liveDesc,
+                    "terminal: the pre-exit restoration mismatch (fieldwise)")
+        return "terminal: the pre-exit restoration mismatch"
+    }
+    // The descriptor-state evidence AFTER the child exit is captured in
+    // waitExitDraining's caller below (the fd report post-exit).
     guard exited, exitCode == 0 else {
         dumpFailure(name, session.transcript, "application: abnormal termination raw=\(raw) code=\(exitCode) termsig=\(termSig)")
         return "application: abnormal termination raw=\(raw) code=\(exitCode) termsig=\(termSig)"
@@ -370,6 +415,11 @@ func runEnvProof(selfDir: String, bootstrapPath: String) -> [CaseResult] {
     var results: [CaseResult] = []
     let budgetKey = "NEEDLETAIL_REQUEST_BUDGET"
     let homeKey = "HOME"
+    // M4-MAC-06B: GENUINELY EXERCISE the removal — the budget is set in
+    // THIS process (the parent), so the merge must strip a variable that
+    // actually exists in the inherited environment.
+    setenv(budgetKey, "7", 1)
+    defer { unsetenv(budgetKey) }
     let envCases: [(key: String, mustBeAbsent: Bool)] = [(budgetKey, true), (homeKey, false)]
     for (key, mustBeAbsent) in envCases {
         let session = Session(launcher: "posix-ctty", bootstrapPath: bootstrapPath)

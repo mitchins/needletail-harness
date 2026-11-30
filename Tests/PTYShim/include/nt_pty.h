@@ -66,6 +66,7 @@ int childReapedState(const nt_pty_t *pty);
  * after the child exits the termios is still readable. Returns 0 and
  * fills current with the slave's live termios; -1 if unavailable. */
 int nt_pty_slave_termios(nt_pty_t *pty, struct termios *current);
+int nt_pty_slave_saved(nt_pty_t *pty, struct termios *saved);
 /* 1 when the spawn-time initial termios was captured, else 0. */
 int nt_pty_have_initial_termios(nt_pty_t *pty);
 /* The retained slave descriptor (post-exit termios oracle anchor). */
@@ -89,6 +90,8 @@ int nt_bootstrap_acquire_ctty(void);
 /* M4-MAC-06: the last teardown reaping outcome (the bounded report). */
 extern char nt_last_reap_report[160];
 const char *nt_last_reap_report_cstr(void);
+/* M4-MAC-06B: descriptor-state report (the closed vs the unusable discrimination). */
+void nt_pty_fd_report(nt_pty_t *pty, char *buf, size_t len);
 /* 1 when the live slave termios equals the spawn-time capture exactly
  * (full struct memcmp, c_cc included); 0 when it differs; -1 if
  * unavailable. */

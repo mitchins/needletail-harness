@@ -11,6 +11,7 @@
 #define _GNU_SOURCE 1
 #include <spawn.h>
 #include <unistd.h>
+#include <sys/stat.h>
 extern char **environ;
 #define _DARWIN_C_SOURCE 1
 #include "nt_pty.h"
@@ -247,6 +248,12 @@ int nt_pty_resize(nt_pty_t *pty, int rows, int cols) {
     return ioctl(pty->masterFd, TIOCSWINSZ, &size);
 }
 
+int nt_pty_slave_saved(nt_pty_t *pty, struct termios *saved) {
+    if (pty == NULL || saved == NULL || !pty->haveSavedTermios) return -1;
+    *saved = pty->savedSlaveTermios;
+    return 0;
+}
+
 int nt_pty_slave_termios(nt_pty_t *pty, struct termios *current) {
     if (pty == NULL || current == NULL || pty->slaveFd < 0) {
         return -1;
@@ -367,6 +374,36 @@ int nt_pty_wait(nt_pty_t *pty, int timeout_ms) {
  * no process-name matching, no unowned-process cleanup. */
 
 char nt_last_reap_report[160] = "no-teardown-yet";
+
+/* M4-MAC-06B: the descriptor-state report for one pty. Distinguishes a
+ * closed descriptor (EBADF on F_GETFD) from a retained descriptor whose
+ * terminal device has become unusable (the fstat failure or a
+ * non-character device). */
+void nt_pty_fd_report(nt_pty_t *pty, char *buf, size_t len) {
+    if (pty == NULL || buf == NULL || len == 0) return;
+    int fd = pty->slaveFd;
+    if (fd < 0) {
+        snprintf(buf, len, "slave=CLOSED(fd<0)");
+        return;
+    }
+    int flags = fcntl(fd, F_GETFD);
+    if (flags == -1) {
+        snprintf(buf, len, "slave=fd%d F_GETFD=EBADF errno=%d", fd, errno);
+        return;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0) {
+        snprintf(buf, len, "slave=fd%d F_GETFD=ok FSTAT-FAIL errno=%d", fd, errno);
+        return;
+    }
+    if (!S_ISCHR(st.st_mode)) {
+        snprintf(buf, len, "slave=fd%d F_GETFD=ok FSTAT-not-chardev mode=%x", fd, (unsigned)st.st_mode);
+        return;
+    }
+    int masterFlags = pty->masterFd >= 0 ? fcntl(pty->masterFd, F_GETFD) : -2;
+    snprintf(buf, len, "slave=fd%d F_GETFD=ok CHRDEV rdev=%lx master=%d mF_GETFD=%d",
+             fd, (unsigned long)st.st_rdev, pty->masterFd, masterFlags);
+}
 const char *nt_last_reap_report_cstr(void) {
     return nt_last_reap_report;
 }
@@ -392,7 +429,21 @@ void nt_pty_close(nt_pty_t *pty) {
                      "already-reaped-elsewhere pid=%d (ECHILD)", (int)pid);
             pty->childPid = -1;
         }
+        /* M4-MAC-06B: the descriptors close on EVERY path — the
+         * already-reaped early paths previously skipped the closes and
+         * invalidated the post-exit termios oracle. */
+        if (pty->masterFd >= 0) {
+            close(pty->masterFd);
+            pty->masterFd = -1;
+        }
+        if (pty->slaveFd >= 0) {
+            close(pty->slaveFd);
+            pty->slaveFd = -1;
+        }
         if (pty->childPid < 0) {
+            /* Already reaped: report the ownership, never signal. */
+            snprintf(nt_last_reap_report, sizeof(nt_last_reap_report),
+                     "already-reaped pid=%d (descriptors closed)", (int)pid);
             return;
         }
         /* Phase 1: already exited? */
