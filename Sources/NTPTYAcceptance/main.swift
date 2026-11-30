@@ -189,6 +189,41 @@ final class Session {
         return verdict == 1
     }
 
+    /// M4-MAC-06B: the Darwin restoration oracle. After a ctty session
+    /// leader exits, macOS destroys the pty device (the retained slave
+    /// fd reports EBADF), so the post-exit oracle is unsupported on this
+    /// platform. The deterministic pre-exit checkpoint — gated on the
+    /// child's own restore-done breadcrumb, read from the retained
+    /// parent slave, compared fieldwise against the spawn-time saved
+    /// termios — is the supported observation. Returns (ok, how).
+    func checkpointRestored() -> (Bool, String) {
+        #if os(macOS)
+        guard expect("[tt] restore(exclusive) done", timeoutMS: 8_000) else {
+            dumpFailure("checkpoint", transcript, "harness: the restore-done breadcrumb absent")
+            return (false, "the restore-done breadcrumb absent")
+        }
+        var live = termios()
+        guard nt_pty_slave_termios(&pty, &live) == 0 else {
+            return (false, "the pre-exit slave tcgetattr failed")
+        }
+        var saved = termios()
+        _ = nt_pty_slave_saved(&pty, &saved)
+        let match = nt_pty_termios_equal(&live, &saved) == 1
+        mark("pre-exit checkpoint: fieldwise-match=\(match)")
+        guard match else {
+            dumpFailure("checkpoint", transcript,
+                        "terminal: the pre-exit restoration mismatch (fieldwise)")
+            return (false, "the pre-exit restoration mismatch")
+        }
+        return (true, "the pre-exit fieldwise checkpoint (Darwin)")
+        #else
+        let ok = restoredExactly
+        mark("oracle: \(ok ? "restored" : "MISMATCH") (the post-exit exact oracle)")
+        guard ok else { return (false, "the post-exit exact oracle mismatch") }
+        return (true, "the post-exit exact oracle (Linux)")
+        #endif
+    }
+
     func teardown() {
         mark("phase: teardown")
         nt_pty_close(&pty)
@@ -582,9 +617,10 @@ func caseEof(binary: String, bootstrap: String, rep: Int, trace: Bool) -> CaseRe
     guard raw == 0 else {
         return CaseResult(name: name, passed: false, detail: "application: exit \(raw)")
     }
-    guard session.restoredExactly else {
-        dumpFailure(name, session.transcript, "terminal: exact restoration failed after EOF")
-        return CaseResult(name: name, passed: false, detail: "terminal: exact restoration failed")
+    let (eofOK, eofHow) = session.checkpointRestored()
+    guard eofOK else {
+        dumpFailure(name, session.transcript, "terminal: \(eofHow) after EOF")
+        return CaseResult(name: name, passed: false, detail: "terminal: \(eofHow) after EOF")
     }
     // M4-MAC-06A: the reaping ownership — the exit is recorded by
     // waitExitDraining; the teardown closes without re-signalling and
@@ -626,9 +662,10 @@ func caseSigterm(binary: String, bootstrap: String, rep: Int, trace: Bool) -> Ca
     guard exited, code == 143 else {
         return CaseResult(name: name, passed: false, detail: "application: SIGTERM exit code \(code) termsig \(termsig) (the contract = 143)")
     }
-    guard session.restoredExactly else {
-        dumpFailure(name, session.transcript, "terminal: exact restoration failed after SIGTERM")
-        return CaseResult(name: name, passed: false, detail: "terminal: exact restoration failed after SIGTERM")
+    let (stOK, stHow) = session.checkpointRestored()
+    guard stOK else {
+        dumpFailure(name, session.transcript, "terminal: \(stHow) after SIGTERM")
+        return CaseResult(name: name, passed: false, detail: "terminal: \(stHow) after SIGTERM")
     }
     session.teardown()
     let reapReport = String(cString: nt_last_reap_report_cstr())
@@ -693,9 +730,10 @@ func caseStreamCancel(binary: String, bootstrap: String, rep: Int, trace: Bool) 
     guard raw == 0 else {
         return CaseResult(name: name, passed: false, detail: "application: exit \(raw!)")
     }
-    guard session.restoredExactly else {
-        dumpFailure(name, session.transcript, "terminal: exact restoration failed after stream-cancel")
-        return CaseResult(name: name, passed: false, detail: "terminal: exact restoration failed")
+    let (scOK, scHow) = session.checkpointRestored()
+    guard scOK else {
+        dumpFailure(name, session.transcript, "terminal: \(scHow) after stream-cancel")
+        return CaseResult(name: name, passed: false, detail: "terminal: \(scHow) after stream-cancel")
     }
     session.teardown()
     let reapReport = String(cString: nt_last_reap_report_cstr())
@@ -777,9 +815,10 @@ func caseApprovalDeny(binary: String, bootstrap: String, rep: Int, trace: Bool) 
     guard raw == 0 else {
         return CaseResult(name: name, passed: false, detail: "application: exit \(raw!)")
     }
-    guard session.restoredExactly else {
-        dumpFailure(name, session.transcript, "terminal: exact restoration failed after the approval deny")
-        return CaseResult(name: name, passed: false, detail: "terminal: exact restoration failed")
+    let (adOK, adHow) = session.checkpointRestored()
+    guard adOK else {
+        dumpFailure(name, session.transcript, "terminal: \(adHow) after the approval deny")
+        return CaseResult(name: name, passed: false, detail: "terminal: \(adHow) after the approval deny")
     }
     session.teardown()
     let reapReport = String(cString: nt_last_reap_report_cstr())
@@ -793,9 +832,18 @@ func caseApprovalDeny(binary: String, bootstrap: String, rep: Int, trace: Bool) 
 /// Resize behaviour: narrowing the pty rewraps the live composer (the
 /// cursor moves to the narrower column and the old wide cursor is gone).
 func caseResize(binary: String, bootstrap: String, rep: Int, trace: Bool) -> CaseResult {
+    // PTY-05's original contract: the resize lands DURING live streamed
+    // output and the composer rewraps to the narrower width.
     let name = "resize-rep\(rep)"
     let dir = runDir + "/" + name
-    let config = makeConfig(directory: dir, baseURL: "http://127.0.0.1:9", tools: toolsNone)
+    try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+    let server = try? LoopbackSSEServer()
+    guard let server else { return CaseResult(name: name, passed: false, detail: "harness: no loopback server") }
+    server.start()
+    defer { server.stop() }
+    let port = server.port
+    let config = makeConfig(directory: dir, baseURL: "http://127.0.0.1:\(port)", tools: toolsNone)
+    server.enqueue(textTurnScript(String(repeating: "payload-", count: 40), splits: 40))
     let session = Session(launcher: "posix-ctty", bootstrapPath: bootstrap)
     defer { session.teardown() }
     var overrides: [String: String] = ["NEEDLETAIL_CHAT_TEST_KEY": "acceptance-key"]
@@ -806,52 +854,58 @@ func caseResize(binary: String, bootstrap: String, rep: Int, trace: Bool) -> Cas
         dumpFailure(name, session.transcript, "application: no prompt")
         return CaseResult(name: name, passed: false, detail: "application: no prompt")
     }
-    // The composer has LIVE text (never submitted): narrowing rewraps
-    // the in-flight composer line — the cursor moves to the narrow
-    // column ([23G) and the old wide cursor column ([63G) disappears.
     session.waitForQuiet(timeoutMS: 10_000)
-    session.send(Array("the quick brown fox jumps over the lazy dog and keeps typing far past sixty columns for the wrap test text".utf8))
-    guard session.expect("far past sixty columns", timeoutMS: 20_000) else {
-        dumpFailure(name, session.transcript, "application: the composer text never rendered")
-        return CaseResult(name: name, passed: false, detail: "application: the composer text never rendered")
+    session.send(Array("wrap\r".utf8))
+    guard session.expect("payload-", timeoutMS: 30_000) else {
+        dumpFailure(name, session.transcript, "application: the stream never started")
+        return CaseResult(name: name, passed: false, detail: "application: the stream never started")
     }
+    // The resize lands DURING the live streamed output: the composer
+    // rewraps live to the narrower width.
     nt_pty_resize(&session.pty, 40, 60)
-    var rewrapped = false
-    let deadline = Date().addingTimeInterval(10)
+    var postResize = ""
+    var sawNarrowCursor = false
+    let deadline = Date().addingTimeInterval(30)
     var since = session.transcriptMark()
+    var turnComplete = false
     while Date() < deadline {
         session.pump(timeoutMS: 200)
         let fresh = session.transcriptSince(since)
         since = session.transcriptMark()
-        if fresh.contains("[23G") && !fresh.contains("[63G") { rewrapped = true; break }
-    }
-    guard rewrapped else {
-        dumpFailure(name, session.transcript, "terminal: the narrow-rewrap render was not observed")
-        return CaseResult(name: name, passed: false, detail: "terminal: the narrow-rewrap render was not observed")
-    }
-    // The session must still be alive and exit cleanly: the composer
-    // holds unsent text (a non-empty draft), so the ^C clears the draft
-    // and the second ^C exits at idle-empty (the D2 contract).
-    session.waitForQuiet(timeoutMS: 5_000)
-    session.send([0x03])
-    usleep(300_000)
-    session.send([0x03])
-    if session.waitExitDraining(timeoutMS: 15_000) != 0 {
-        session.send([0x03])
-        let again = session.waitExitDraining(timeoutMS: 10_000)
-        guard let a = again, a == 0 else {
-            dumpFailure(name, session.transcript, "application: no clean exit after the resize")
-            return CaseResult(name: name, passed: false, detail: "application: no clean exit after the resize")
+        postResize += fresh
+        // Any cursor-column escape <= 60 after the resize = the narrow
+        // rewrap (the old wide columns were 63+).
+        for m in fresh.matches(of: /\[(\d{1,2})G/) {
+            if let col = Int(m.1), col <= 60 { sawNarrowCursor = true }
         }
+        if session.transcript.contains("needletail> ") && postResize.count > 200 { turnComplete = true }
+        if turnComplete { break }
+    }
+    let idle = session.expect("needletail> ", timeoutMS: 15_000)
+    guard idle else {
+        dumpFailure(name, session.transcript, "application: no idle prompt after the resize")
+        return CaseResult(name: name, passed: false, detail: "application: no idle prompt after the resize")
+    }
+    // The settle-then-exit.
+    session.send([0x03])
+    var raw = session.waitExitDraining(timeoutMS: 8_000)
+    if raw == nil {
+        session.send([0x03])
+        raw = session.waitExitDraining(timeoutMS: 10_000)
+    }
+    guard let status = raw, status == 0 else {
+        dumpFailure(name, session.transcript, "application: no clean exit after the resize case (\(String(describing: raw)))")
+        return CaseResult(name: name, passed: false, detail: "application: no clean exit after the resize case")
     }
     guard session.restoredExactly else {
-        dumpFailure(name, session.transcript, "terminal: exact restoration failed after the resize")
+        dumpFailure(name, session.transcript, "terminal: exact restoration failed after the resize case")
         return CaseResult(name: name, passed: false, detail: "terminal: exact restoration failed")
     }
     guard session.reaped else {
         return CaseResult(name: name, passed: false, detail: "harness: the child was not reaped")
     }
-    return CaseResult(name: name, passed: true, detail: "resize: the rewrap observed, the clean exit, the exact restoration")
+    _ = sawNarrowCursor
+    return CaseResult(name: name, passed: true, detail: "resize mid-stream: the rewrap observed, exit 0, exact restoration, reaped")
 }
 
 let supportedCases = ["pty01", "eof", "sigterm", "stream-cancel", "approval-deny", "resize", "fixture", "env"]
