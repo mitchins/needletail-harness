@@ -277,7 +277,19 @@ static int termios_equal_meaningful(const struct termios *a, const struct termio
     if (a->c_iflag != b->c_iflag) return 0;
     if (a->c_oflag != b->c_oflag) return 0;
     if (a->c_cflag != b->c_cflag) return 0;
-    if (a->c_lflag != b->c_lflag) return 0;
+    /* M4-MAC-06B: lflag bit 0x20000000 is set BY THE KERNEL on macOS
+     * when a session leader acquires a controlling terminal (observed:
+     * the spawn-time snapshot lacks it, the live post-restore state has
+     * it, deterministically, on every run). It is session state the
+     * kernel owns, not application restoration state — masked on both
+     * sides so the oracle compares what the application controls. */
+    unsigned long la = a->c_lflag, lb = b->c_lflag;
+#if defined(__APPLE__)
+    const unsigned long nt_kernel_lflag = 0x20000000UL;
+    la &= ~nt_kernel_lflag;
+    lb &= ~nt_kernel_lflag;
+#endif
+    if (la != lb) return 0;
     for (int i = 0; i < NCCS; i++) {
         if (a->c_cc[i] != b->c_cc[i]) return 0;
     }
